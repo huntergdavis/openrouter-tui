@@ -1,0 +1,8 @@
+# Compiled binary
+/ortop
+
+# Local snapshot history
+*.jsonl
+
+# Editor / OS cruft
+.DS_Store

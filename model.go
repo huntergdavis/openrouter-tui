@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -109,6 +110,12 @@ func (m model) View() string {
 	if m.width == 0 {
 		return "starting…"
 	}
+	// Below this the panels can't render legibly; ask for a resize rather than
+	// drawing a broken or clipped dashboard.
+	if m.width < 24 || m.height < 9 {
+		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center,
+			dimStyle.Render(fmt.Sprintf("terminal too small\n%d×%d — need ≥24×9", m.width, m.height)))
+	}
 	if !m.haveData && m.err == nil {
 		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center,
 			dimStyle.Render("contacting OpenRouter…"))
@@ -117,25 +124,55 @@ func (m model) View() string {
 	header := m.renderHeader()
 	footer := m.renderFooter()
 
-	// Remaining vertical space goes to charts. Account for borders/padding.
-	used := lipgloss.Height(header) + lipgloss.Height(footer)
-	chartArea := m.height - used
-	if chartArea < 6 {
-		chartArea = 6
-	}
-	lineH := chartArea/2 - 2
-	barH := chartArea - lineH - 4
-	if lineH < 3 {
-		lineH = 3
-	}
-	if barH < 3 {
-		barH = 3
+	// Charts stack vertically (bottom-style). Daily gets a full-width row so its
+	// 14 labelled bars stay legible; weekly+monthly share a row below the
+	// scrolling line. Sections are dropped from the layout as height shrinks so
+	// what remains is always readable rather than clipped.
+	avail := m.height - lipgloss.Height(header) - lipgloss.Height(footer)
+
+	const (
+		secLine = iota // balance-over-time scroller
+		secDaily
+		secWeekMonth
+	)
+	// Inclusion order favors the day/week/month breakdown the user asked for;
+	// the scrolling line is the first thing dropped when vertical space is tight.
+	var present []int
+	switch {
+	case avail >= 15:
+		present = []int{secLine, secDaily, secWeekMonth}
+	case avail >= 9:
+		present = []int{secDaily, secWeekMonth}
+	case avail >= 5:
+		present = []int{secDaily}
 	}
 
-	line := m.renderLineChart(m.width-4, lineH)
-	bars := m.renderBars(barH)
-
-	return strings.Join([]string{header, line, bars, footer}, "\n")
+	parts := []string{header}
+	if len(present) > 0 {
+		n := len(present)
+		base, extra := avail/n, avail%n
+		var mids []string
+		for i, kind := range present {
+			h := base
+			if i < extra {
+				h++ // hand the rounding remainder to the topmost sections
+			}
+			switch kind {
+			case secLine:
+				mids = append(mids, m.renderLineChart(m.width, h))
+			case secDaily:
+				mids = append(mids, buildBarChart("Daily (14d)", m.store.Daily(14), m.width, h, colAccent, dailyLabel))
+			case secWeekMonth:
+				mids = append(mids, m.renderWeekMonth(h))
+			}
+		}
+		parts = append(parts, fitHeight(strings.Join(mids, "\n"), avail))
+	} else {
+		// No room for charts; pad so the footer stays pinned to the bottom.
+		parts = append(parts, fitHeight("", avail))
+	}
+	parts = append(parts, footer)
+	return strings.Join(parts, "\n")
 }
 
 func (m model) renderHeader() string {
@@ -174,7 +211,11 @@ func (m model) renderHeader() string {
 	default:
 		gaugeLabel = "no budget/limit set"
 	}
-	gauge := renderGauge(w-len(gaugeLabel)-3, frac) + " " + dimStyle.Render(gaugeLabel)
+	// On a narrow header, drop the wordy label so the bar still fits on one line.
+	if w-len(gaugeLabel)-4 < 8 && frac > 0 {
+		gaugeLabel = fmt.Sprintf("%.0f%%", frac*100)
+	}
+	gauge := renderGauge(w-len(gaugeLabel)-4, frac) + " " + dimStyle.Render(gaugeLabel)
 
 	// Key info line.
 	keyBits := []string{}
@@ -197,7 +238,7 @@ func (m model) renderHeader() string {
 	if line3 != "" {
 		body += "\n" + line3
 	}
-	return panelStyle.Width(w).Render(titleStyle.Render("ortop — OpenRouter monitor") + "\n" + body)
+	return panelStyle.Width(m.width - 2).Render(titleStyle.Render("ortop — OpenRouter monitor") + "\n" + body)
 }
 
 // renderGauge draws a [████░░░░] style bar for a 0..1 fraction.
@@ -224,12 +265,21 @@ func renderGauge(width int, frac float64) string {
 	return "[" + bar + "]"
 }
 
+// renderLineChart draws the scrolling balance-over-time panel. w and h are the
+// total cell budget for the panel (border + title included).
 func (m model) renderLineChart(w, h int) string {
 	rows := m.store.Rows()
 	title := "Balance over time"
 	useRemaining := m.last.HasCredits
 
-	ch := tslc.New(w-2, h)
+	cw, chH := w-4, h-3 // content area inside border (2) + padding (2) / title (1)
+	if cw < 1 {
+		cw = 1
+	}
+	if chH < 1 {
+		chH = 1
+	}
+	ch := tslc.New(cw, chH)
 	ch.SetStyle(lipgloss.NewStyle().Foreground(colAccent))
 	ch.AxisStyle = lipgloss.NewStyle().Foreground(colDim)
 	ch.LabelStyle = lipgloss.NewStyle().Foreground(colDim)
@@ -237,8 +287,8 @@ func (m model) renderLineChart(w, h int) string {
 
 	if len(rows) < 2 {
 		inner := dimStyle.Render("collecting data… charts fill in as snapshots accumulate")
-		return panelStyle.Width(w).Render(titleStyle.Render(title) + "\n" +
-			lipgloss.Place(w-2, h-1, lipgloss.Center, lipgloss.Center, inner))
+		return panelStyle.Width(w - 2).Render(titleStyle.Render(title) + "\n" +
+			lipgloss.Place(cw, chH, lipgloss.Center, lipgloss.Center, inner))
 	}
 	if !useRemaining {
 		title = "Cumulative usage over time"
@@ -251,31 +301,58 @@ func (m model) renderLineChart(w, h int) string {
 		ch.Push(tslc.TimePoint{Time: r.Fetched, Value: v})
 	}
 	ch.DrawBraille()
-	return panelStyle.Width(w).Render(titleStyle.Render(title) + "\n" + ch.View())
+	return panelStyle.Width(w - 2).Render(titleStyle.Render(title) + "\n" + ch.View())
 }
 
-func (m model) renderBars(h int) string {
-	colW := (m.width - 4) / 3
-	daily := buildBarChart("Daily (14d)", m.store.Daily(14), colW, h, colAccent)
-	weekly := buildBarChart("Weekly (8w)", m.store.Weekly(8), colW, h, colGood)
-	monthly := buildBarChart("Monthly (6m)", m.store.Monthly(6), colW, h, colWarn)
-	return lipgloss.JoinHorizontal(lipgloss.Top, daily, weekly, monthly)
+// renderWeekMonth places the weekly and monthly charts side by side, together
+// filling the full width. On a very narrow terminal it drops to weekly only.
+func (m model) renderWeekMonth(h int) string {
+	if m.width < 40 {
+		return buildBarChart("Weekly (8w)", m.store.Weekly(8), m.width, h, colGood, weeklyLabel)
+	}
+	colW := m.width / 2
+	wk := buildBarChart("Weekly (8w)", m.store.Weekly(8), colW, h, colGood, weeklyLabel)
+	mo := buildBarChart("Monthly (6m)", m.store.Monthly(6), m.width-colW, h, colWarn, monthlyLabel)
+	return lipgloss.JoinHorizontal(lipgloss.Top, wk, mo)
 }
 
-func buildBarChart(title string, buckets []Bucket, w, h int, col lipgloss.Color) string {
+// fitHeight forces a block to exactly n rows, padding with blank lines or
+// truncating, so the footer always lands on the bottom row.
+func fitHeight(s string, n int) string {
+	if n < 0 {
+		n = 0
+	}
+	var lines []string
+	if s != "" {
+		lines = strings.Split(s, "\n")
+	}
+	for len(lines) < n {
+		lines = append(lines, "")
+	}
+	return strings.Join(lines[:n], "\n")
+}
+
+func buildBarChart(title string, buckets []Bucket, w, h int, col lipgloss.Color, label func(int, []Bucket) string) string {
 	inner := panelStyle.Width(w - 2)
 	if len(buckets) == 0 {
 		return inner.Height(h).Render(titleStyle.Render(title) + "\n" +
 			dimStyle.Render("no data yet"))
 	}
 
-	bc := barchart.New(w-4, h-2)
+	cw, ch := w-4, h-3 // leave room for border (2) + title (1)
+	if cw < 1 {
+		cw = 1
+	}
+	if ch < 1 {
+		ch = 1
+	}
+	bc := barchart.New(cw, ch)
 	style := lipgloss.NewStyle().Foreground(col)
 	var total float64
-	for _, b := range buckets {
+	for i, b := range buckets {
 		total += b.Spend
 		bc.Push(barchart.BarData{
-			Label: shortLabel(title, b.Start),
+			Label: label(i, buckets),
 			Values: []barchart.BarValue{{
 				Name:  "spend",
 				Value: b.Spend,
@@ -288,17 +365,41 @@ func buildBarChart(title string, buckets []Bucket, w, h int, col lipgloss.Color)
 	return inner.Render(titleStyle.Render(title) + "  " + subtitle + "\n" + bc.View())
 }
 
-// shortLabel picks a compact axis label appropriate to the bucket granularity.
-func shortLabel(title string, t time.Time) string {
-	switch {
-	case strings.HasPrefix(title, "Daily"):
-		return t.Format("1/2")
-	case strings.HasPrefix(title, "Weekly"):
-		return t.Format("1/2")
+// weekdayAbbrev returns a short, unambiguous weekday tag (Sunday and Thursday
+// get two letters so they don't collide with Saturday and Tuesday).
+func weekdayAbbrev(t time.Time) string {
+	switch t.Weekday() {
+	case time.Monday:
+		return "M"
+	case time.Tuesday:
+		return "T"
+	case time.Wednesday:
+		return "W"
+	case time.Thursday:
+		return "TH"
+	case time.Friday:
+		return "F"
+	case time.Saturday:
+		return "S"
 	default:
-		return t.Format("Jan")
+		return "SU"
 	}
 }
+
+// dailyLabel renders e.g. "M1", "T1", … "S2", "SU2": the weekday plus which
+// week of the displayed window it falls in (1 = earliest week shown).
+func dailyLabel(i int, bs []Bucket) string {
+	base := truncWeek(bs[0].Start)
+	target := truncWeek(bs[i].Start)
+	wi := 1
+	for w := base; w.Before(target); w = w.AddDate(0, 0, 7) {
+		wi++
+	}
+	return weekdayAbbrev(bs[i].Start) + strconv.Itoa(wi)
+}
+
+func weeklyLabel(i int, bs []Bucket) string  { return bs[i].Start.Format("1/2") }
+func monthlyLabel(i int, bs []Bucket) string { return bs[i].Start.Format("Jan") }
 
 func (m model) renderFooter() string {
 	bits := []string{

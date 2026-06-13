@@ -36,9 +36,9 @@ func (s Stats) Remaining() float64 { return s.TotalCredits - s.TotalUsage }
 // Client is a minimal read-only OpenRouter API client. It only ever issues
 // GET requests — it cannot create, modify, or spend anything.
 type Client struct {
-	http      *http.Client
-	apiKey    string // inference key, used for /key
-	provKey   string // provisioning/management key, used for /credits (optional)
+	http    *http.Client
+	apiKey  string // inference key, used for /key
+	provKey string // provisioning/management key, used for /credits (optional)
 }
 
 func NewClient(apiKey, provKey string) *Client {

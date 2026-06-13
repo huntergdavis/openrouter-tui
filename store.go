@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"sort"
 	"time"
 )
 
@@ -121,25 +120,32 @@ func (s *Store) bucketBy(key func(time.Time) time.Time, next func(time.Time) tim
 	if len(sums) == 0 {
 		return nil
 	}
-	// Find the latest bucket, then walk back `limit` periods filling gaps.
-	var latest time.Time
+	// Determine the actual span of recorded data. We never pad before the first
+	// snapshot or project past the last — the chart only shows real periods.
+	var earliest, latest time.Time
+	first := true
 	for k := range sums {
+		if first {
+			earliest, latest, first = k, k, false
+			continue
+		}
+		if k.Before(earliest) {
+			earliest = k
+		}
 		if k.After(latest) {
 			latest = k
 		}
 	}
-	// Build the contiguous list of period starts ending at `latest`.
-	starts := []time.Time{latest}
-	for len(starts) < limit {
-		prev := starts[len(starts)-1]
-		// step back one period by subtracting from just before prev
-		p := key(prev.Add(-time.Second))
-		if p.Equal(prev) {
-			break
-		}
-		starts = append(starts, p)
+	// Contiguous period starts across [earliest, latest], keeping the most recent
+	// `limit`. Interior gaps (periods the app wasn't running) stay as zero so the
+	// time axis is evenly spaced.
+	var starts []time.Time
+	for t := earliest; !t.After(latest); t = next(t) {
+		starts = append(starts, t)
 	}
-	sort.Slice(starts, func(i, j int) bool { return starts[i].Before(starts[j]) })
+	if len(starts) > limit {
+		starts = starts[len(starts)-limit:]
+	}
 	out := make([]Bucket, 0, len(starts))
 	for _, st := range starts {
 		out = append(out, Bucket{Start: st, Spend: sums[st]})
